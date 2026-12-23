@@ -1,4 +1,4 @@
-# 自动同步上游仓库代码（仅 master 分支）
+# 自动同步上游仓库代码（默认同步 main 分支）
 #
 # 触发方式：
 #   1. 定时：每 6 小时运行一次，按北京时间从 06:00 开始，
@@ -6,9 +6,11 @@
 #   2. 手动：Actions -> sync-upstream -> Run workflow
 #
 # 说明：
-#   - 定时任务只在仓库的默认分支上运行，因此本文件必须位于默认分支 master 上才会生效
-#   - 上游存在新提交时，优先快进合并；若 fork 的 master 上有独有提交，则创建合并提交
-#   - 手动触发时可开启 force，将 master 强制重置为上游的最新状态（会丢弃 fork 上 master 独有的提交）
+#   - 定时任务只在仓库的默认分支上运行，因此本文件必须位于默认分支 main 上才会生效
+#   - 上游仓库与目标分支的默认值统一由顶层 env 中的 DEFAULT_UPSTREAM / DEFAULT_BRANCH 控制
+#     （定时触发没有 inputs，会自动回退到这两个全局默认值；手动触发留空时同样回退）
+#   - 上游存在新提交时，优先快进合并；若 fork 的目标分支上有独有提交，则创建合并提交
+#   - 手动触发时可开启 force，将目标分支强制重置为上游的最新状态（会丢弃 fork 上独有的提交）
 #   - 若配置了 secrets.UPSTREAM_SYNC_TOKEN（PAT），则使用该令牌推送，可触发下游 workflow；
 #     未配置时使用默认的 GITHUB_TOKEN，由它推送的提交不会触发其他 workflow
 
@@ -22,15 +24,15 @@ on:
   workflow_dispatch:
     inputs:
       upstream:
-        description: "上游仓库（owner/repo），留空使用默认值"
+        description: "上游仓库（owner/repo），留空使用全局默认 DEFAULT_UPSTREAM"
         type: string
-        default: "yibaiba/hideck"
+        default: ""
       branch:
-        description: "要同步的分支"
+        description: "要同步的分支，留空使用全局默认 DEFAULT_BRANCH"
         type: string
-        default: "main"
+        default: ""
       force:
-        description: "强制同步（丢弃 fork 上 master 独有的提交）"
+        description: "强制同步（丢弃 fork 上目标分支独有的提交）"
         type: boolean
         default: false
 
@@ -42,34 +44,44 @@ concurrency:
   group: sync-upstream
   cancel-in-progress: false
 
+# 全局参数：唯一默认值来源（定时触发与手动触发留空时都会使用这里的值）
+env:
+  DEFAULT_UPSTREAM: yibaiba/hideck
+  DEFAULT_BRANCH: main
+
 jobs:
   sync:
-    name: Sync ${{ inputs.branch }} from upstream
+    name: sync-upstream
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      UPSTREAM_REPO: ${{ inputs.upstream }}
-      TARGET_BRANCH: ${{ inputs.branch }}
-      FORCE_SYNC: ${{ inputs.force }}
-      SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
     steps:
       - name: Checkout fork branch
         uses: actions/checkout@v6
         with:
-          ref: ${{ env.TARGET_BRANCH }}
+          ref: ${{ inputs.branch || env.DEFAULT_BRANCH }}
           fetch-depth: 0
-          token: ${{ env.SYNC_TOKEN }}
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
 
       - name: Sync upstream branch
         shell: bash
+        env:
+          UPSTREAM_REPO: ${{ inputs.upstream || env.DEFAULT_UPSTREAM }}
+          TARGET_BRANCH: ${{ inputs.branch || env.DEFAULT_BRANCH }}
+          FORCE_SYNC: ${{ inputs.force || 'false' }}
         run: |
           set -euo pipefail
+
+          # 防御：上游仓库和分支不能为空
+          : "${UPSTREAM_REPO:?UPSTREAM_REPO 不能为空}"
+          : "${TARGET_BRANCH:?TARGET_BRANCH 不能为空}"
 
           # 在上游仓库本身运行时不做事，避免自己同步自己
           if [ "${GITHUB_REPOSITORY,,}" = "${UPSTREAM_REPO,,}" ]; then
             echo "当前仓库就是上游仓库，无需同步。"
             exit 0
           fi
+
+          echo "同步 ${UPSTREAM_REPO}/${TARGET_BRANCH} -> ${GITHUB_REPOSITORY}:${TARGET_BRANCH}"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
