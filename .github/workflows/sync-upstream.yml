@@ -44,13 +44,13 @@ concurrency:
 
 jobs:
   sync:
-    name: Sync ${{ inputs.branch || 'master' }} from upstream
+    name: Sync ${{ inputs.branch || 'main' }} from upstream
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      UPSTREAM_REPO: ${{ inputs.upstream || 'MengMengCode/VoCat' }}
-      TARGET_BRANCH: ${{ inputs.branch || 'master' }}
-      FORCE_SYNC: ${{ inputs.force || 'false' }}
+      UPSTREAM_REPO: ${{ inputs.upstream }}
+      TARGET_BRANCH: ${{ inputs.branch }}
+      FORCE_SYNC: ${{ inputs.force }}
       SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
     steps:
       - name: Checkout fork branch
