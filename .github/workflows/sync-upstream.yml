@@ -44,7 +44,7 @@ concurrency:
 
 jobs:
   sync:
-    name: Sync ${{ inputs.branch || 'main' }} from upstream
+    name: Sync ${{ inputs.branch }} from upstream
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
