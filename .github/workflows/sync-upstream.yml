@@ -3,12 +3,13 @@
 # 触发方式：
 #   1. 定时：每 6 小时运行一次，按北京时间从 06:00 开始，
 #      即北京时间 06:00 / 12:00 / 18:00 / 00:00（对应 UTC 22:00 / 04:00 / 10:00 / 16:00）
-#   2. 手动：Actions -> sync-upstream -> Run workflow
+#   2. 修改本工作流文件后自动运行一次（push 且仅改动本文件时触发）
+#   3. 手动：Actions -> sync-upstream -> Run workflow
 #
 # 说明：
 #   - 定时任务只在仓库的默认分支上运行，因此本文件必须位于默认分支 main 上才会生效
 #   - 上游仓库与目标分支的默认值统一由顶层 env 中的 DEFAULT_UPSTREAM / DEFAULT_BRANCH 控制
-#     （定时触发没有 inputs，会自动回退到这两个全局默认值；手动触发留空时同样回退）
+#     （定时/推送触发没有 inputs，会自动回退到这两个全局默认值；手动触发留空时同样回退）
 #   - 上游存在新提交时，优先快进合并；若 fork 的目标分支上有独有提交，则创建合并提交
 #   - 手动触发时可开启 force，将目标分支强制重置为上游的最新状态（会丢弃 fork 上独有的提交）
 #   - 若配置了 secrets.UPSTREAM_SYNC_TOKEN（PAT），则使用该令牌推送，可触发下游 workflow；
@@ -21,6 +22,12 @@ on:
     # 北京时间 06:00 / 12:00 / 18:00 / 00:00，即 UTC 22:00 / 04:00 / 10:00 / 16:00
     # （GitHub 的 cron 一律按 UTC 解释）
     - cron: "0 4,10,16,22 * * *"
+  push:
+    # 本工作流文件被修改并推送到 main 时自动运行一次
+    branches:
+      - main
+    paths:
+      - ".github/workflows/sync-upstream.yml"
   workflow_dispatch:
     inputs:
       upstream:
