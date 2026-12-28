@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setLocale } from '../src/i18n/index.ts'
 import { createPinia, setActivePinia } from 'pinia'
-import { phoneService, type PhoneCall, type PhoneEvent, type PhoneRecord } from '../src/services/phone'
+import { phoneService, type PhoneCall, type PhoneDevice, type PhoneEvent, type PhoneRecord } from '../src/services/phone'
 import { usePhoneStore } from '../src/stores/phone'
 import {
   formatCallTime,
@@ -498,6 +498,25 @@ test('an empty active response clears a stale call even when history fails', asy
   })
 })
 
+test('refreshDevices reloads device changes when returning to the phone page', async () => {
+  const originalDevices = phoneService.devices
+  const device: PhoneDevice = {
+    id: 'reader-1', name: 'SIM reader', iccid: '', voice: { ready: true }, phone_mode: 'wifi'
+  }
+  try {
+    phoneService.devices = async () => [device]
+    setActivePinia(createPinia())
+    const store = usePhoneStore()
+    store.devices = []
+
+    await store.refreshDevices()
+
+    assert.deepEqual(store.devices, [device])
+  } finally {
+    phoneService.devices = originalDevices
+  }
+})
+
 test('resume supersedes an older request and disposal invalidates a pending response', async () => {
   const pending = deferred<PhoneCall[]>()
   await withRefreshServices(() => pending.promise, async () => {
@@ -517,5 +536,53 @@ test('resume supersedes an older request and disposal invalidates a pending resp
     late.resolve([call('late')])
     assert.equal(await resume, false)
     assert.equal(store.currentCall, undefined)
+  })
+})
+
+test('late device list cannot overwrite a newer mode or a newer page refresh', async () => {
+  await withRefreshServices(async () => [], async () => {
+    setActivePinia(createPinia())
+    const store = usePhoneStore()
+    const stale: PhoneDevice = {
+      id: 'wwan0', name: 'Modem', iccid: '', voice: { ready: true }, phone_mode: 'wifi'
+    }
+    for (const initial of ['page', 'details']) {
+      const pending = deferred<PhoneDevice[]>()
+      phoneService.devices = () => pending.promise
+      const old = initial === 'page' ? store.refreshDevices() : store.refreshDetails()
+      phoneService.devices = async () => [{ ...stale, phone_mode: 'volte' }]
+      if (initial === 'page') await store.refreshDetails()
+      else await store.refreshDevices()
+      pending.resolve([stale])
+      await old
+      assert.equal(store.devices[0]?.phone_mode, 'volte')
+    }
+  })
+})
+
+test('device refresh ignores cancelled, superseded and disposed requests', async () => {
+  await withRefreshServices(async () => [], async () => {
+    setActivePinia(createPinia())
+    const store = usePhoneStore()
+    const pending = deferred<PhoneDevice[]>()
+    phoneService.devices = () => pending.promise
+    const controller = new AbortController()
+    const cancelled = store.refreshDevices(controller.signal)
+    controller.abort()
+    pending.resolve([])
+    assert.equal(await cancelled, false)
+
+    const delayed = deferred<PhoneDevice[]>()
+    phoneService.devices = () => delayed.promise
+    const outdated = store.refreshDevices()
+    store.invalidateDeviceRequests()
+    delayed.resolve([])
+    assert.equal(await outdated, false)
+
+    const late = store.refreshDevices()
+    store.dispose()
+    assert.equal(await late, false)
+    phoneService.devices = async () => { throw new Error('device error') }
+    await assert.rejects(store.refreshDevices(), /device error/)
   })
 })
