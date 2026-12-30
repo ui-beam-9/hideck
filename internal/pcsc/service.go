@@ -60,7 +60,7 @@ func selectorLockKey(selector Selector) string {
 }
 
 func canonicalSelector(reader Reader) Selector {
-	return reader.Selector()
+	return reader.PreferredSelector()
 }
 
 func (service *Service) resolveSelector(ctx context.Context, selector Selector) (Selector, error) {
@@ -70,7 +70,7 @@ func (service *Service) resolveSelector(ctx context.Context, selector Selector) 
 	}
 	reader, ok := MatchReader(readers, selector)
 	if !ok {
-		return Selector{}, ErrReaderNotFound
+		return Selector{}, NotFoundError(readers, selector)
 	}
 	if !reader.CardPresent {
 		return Selector{}, ErrNoCard
@@ -143,6 +143,10 @@ func (service *Service) OpenSession(ctx context.Context, selector Selector) (*Se
 	if err := lock.acquire(ctx); err != nil {
 		return nil, err
 	}
+	if ctx != nil && ctx.Err() != nil {
+		lock.release()
+		return nil, ctx.Err()
+	}
 	card, err := service.backend.Open(ctx, resolved)
 	if err != nil {
 		lock.release()
@@ -198,7 +202,7 @@ func (service *Service) Snapshot(ctx context.Context, selector Selector, pin str
 	}
 	reader, ok := MatchReader(readers, selector)
 	if !ok {
-		return Snapshot{}, ErrReaderNotFound
+		return Snapshot{}, NotFoundError(readers, selector)
 	}
 	result := Snapshot{Reader: reader}
 	if !reader.CardPresent {
@@ -215,6 +219,25 @@ func (service *Service) ReadIdentity(ctx context.Context, selector Selector, pin
 	}
 	defer session.Close()
 	return session.readIdentity(ctx, pin)
+}
+
+// ReadPublicIdentity reads the ICCID and the operator name, and never sends a PIN.
+// When only the operator name cannot be read, the ICCID is returned with the error.
+func (service *Service) ReadPublicIdentity(ctx context.Context, selector Selector) (Identity, error) {
+	var identity Identity
+	session, err := service.OpenSession(ctx, selector)
+	if err != nil {
+		return identity, err
+	}
+	defer session.Close()
+	if identity.ICCID, err = readICCID(ctx, session.card); err != nil {
+		return identity, err
+	}
+	if _, err = selectUSIM(ctx, session.card); err != nil {
+		return identity, err
+	}
+	identity.SPN, err = readSPN(ctx, session.card)
+	return identity, err
 }
 
 func requireService(service *Service) error {

@@ -3,7 +3,6 @@ package device
 import (
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/yibaiba/hideck/internal/backend"
 	"github.com/yibaiba/hideck/internal/pcsc"
@@ -20,7 +19,7 @@ type pcscReaderSelection struct {
 // worker's cleanup removes only that worker's claim, never its replacement's.
 func (p *Pool) claimPCSCReaderLocked(worker *Worker, selection pcscReaderSelection) error {
 	for owner, claimed := range p.pcscReaderClaims {
-		if owner != worker && pcscReaderClaimMatches(claimed.Selector(), selection) {
+		if owner != worker && pcscReaderClaimMatches(claimSelector(claimed, selection.reader), selection) {
 			return pcscReaderClaimError(owner.ID, selection.reader)
 		}
 	}
@@ -37,13 +36,39 @@ func (p *Pool) claimPCSCReaderLocked(worker *Worker, selection pcscReaderSelecti
 	return nil
 }
 
+func (p *Pool) pcscReaderOwner(selection pcscReaderSelection) (*Worker, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for owner, claimed := range p.pcscReaderClaims {
+		selector := claimSelector(claimed, selection.reader)
+		if !pcscReaderClaimMatches(selector, selection) {
+			continue
+		}
+		// Keep uncertain slots reserved, but only show the cached identity
+		// when the original port and slot still resolve to this reader.
+		resolved, ok := pcsc.MatchReader(selection.readers, claimed.PreferredSelector())
+		if !ok || resolved.Selector() != selection.reader.Selector() {
+			return nil, pcscReaderClaimError(owner.ID, selection.reader)
+		}
+		return owner, nil
+	}
+	return nil, nil
+}
+
+func claimSelector(claimed, current pcsc.Reader) pcsc.Selector {
+	if current.StableUSBPath != "" {
+		return claimed.PreferredSelector()
+	}
+	return claimed.Selector()
+}
+
 func pcscReaderClaimMatches(selector pcsc.Selector, selection pcscReaderSelection) bool {
 	if reader, ok := pcsc.MatchReader(selection.readers, selector); ok {
 		return reader.Selector() == selection.reader.Selector()
 	}
 	// A renamed, ambiguous slot on the same physical reader is still owned
 	// until its worker closes; uncertainty cannot transfer a live claim.
-	return selector.UsesUSBPath() && strings.TrimSpace(selector.USBPath) == strings.TrimSpace(selection.reader.USBPath)
+	return selector.UsesUSBPath() && selection.reader.MatchesUSBPath(selector.USBPath)
 }
 
 func pcscReaderClaimError(owner string, reader pcsc.Reader) error {

@@ -125,3 +125,154 @@ func TestPCSCClaimsDistinguishSlotsOnOneUSBReader(t *testing.T) {
 		}
 	}
 }
+
+func TestPCSCStableBindingRecoversAfterBusRenumbering(t *testing.T) {
+	cfg := config.DeviceConfig{ID: "a", DeviceBackend: "pcsc", PCSCUSBPath: "0000:00:14.0/usb2/4", PCSCReaderName: "Reader 02 00"}
+	before := pcsc.Reader{Name: "Reader 02 00", USBPath: "5-4", StableUSBPath: cfg.PCSCUSBPath, CardPresent: true}
+	after := pcsc.Reader{Name: "Reader 00 00", USBPath: "4-4", StableUSBPath: cfg.PCSCUSBPath, CardPresent: true}
+	running := pcscSelector(bindPCSCReader(cfg, before))
+	service := pcsc.NewWithBackend(&pcscReaderStateBackend{readers: []pcsc.Reader{after}})
+	for name, selector := range map[string]pcsc.Selector{"configured": pcscSelector(cfg), "running": running} {
+		selection, err := resolvePCSCReader(context.Background(), service, selector)
+		if err != nil || selection.reader != after {
+			t.Fatalf("%s binding lost its reader: %+v, %v", name, selection.reader, err)
+		}
+	}
+	old := pcsc.Selector{USBPath: "5-4", ReaderName: "Reader 02 00"}
+	if _, err := resolvePCSCReader(context.Background(), service, old); !errors.Is(err, pcsc.ErrReaderNotFound) {
+		t.Fatalf("stale bus number was rebound by guessing: %v", err)
+	}
+}
+
+func TestPCSCClaimsTreatBothPathFormsAsOneReader(t *testing.T) {
+	const stable = "0000:00:14.0/usb2/4"
+	single := []pcsc.Reader{{Name: "Reader 00 00", USBPath: "5-4", StableUSBPath: stable}}
+	renamedSlots := []pcsc.Reader{{Name: "New 00 00", USBPath: "5-4", StableUSBPath: stable}, {Name: "New 00 01", USBPath: "5-4", StableUSBPath: stable}}
+	for name, readers := range map[string][]pcsc.Reader{"single": single, "renamed slots": renamedSlots} {
+		for _, paths := range [][2]string{{stable, "5-4"}, {"5-4", stable}} {
+			p := NewPool(&config.Config{})
+			t.Cleanup(p.cancel)
+			owner := &Worker{ID: "owner", Config: config.DeviceConfig{ID: "owner", DeviceBackend: "pcsc", PCSCUSBPath: paths[0], PCSCReaderName: "Reader 00 00"}}
+			p.workers[owner.ID] = owner
+			next := &Worker{ID: "next", Config: bindPCSCReader(config.DeviceConfig{ID: "next", PCSCUSBPath: paths[1]}, readers[0])}
+			err := p.registerWorkerStartingChecked(next, func() error {
+				return p.claimPCSCReaderLocked(next, pcscReaderSelection{reader: readers[0], readers: readers})
+			})
+			if !errors.Is(err, ErrPCSCReaderInUse) {
+				t.Fatalf("%s: owner=%s next=%s shared one reader: %v", name, paths[0], paths[1], err)
+			}
+		}
+	}
+}
+
+func TestPCSCClosingStableClaimFollowsARenumberedBus(t *testing.T) {
+	const stable = "0000:00:14.0/usb2/4"
+	p := NewPool(&config.Config{})
+	t.Cleanup(p.cancel)
+	register := func(id string, reader pcsc.Reader) (*Worker, error) {
+		w := &Worker{ID: id, Config: bindPCSCReader(config.DeviceConfig{ID: id, PCSCUSBPath: stable}, reader)}
+		return w, p.registerWorkerStartingChecked(w, func() error {
+			return p.claimPCSCReaderLocked(w, pcscReaderSelection{reader: reader, readers: []pcsc.Reader{reader}})
+		})
+	}
+	closing, err := register("closing", pcsc.Reader{Name: "Reader 02 00", USBPath: "5-4", StableUSBPath: stable})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.removeWorkerRegistrationIfCurrent(closing)
+	renumbered := pcsc.Reader{Name: "Reader 00 00", USBPath: "4-4", StableUSBPath: stable}
+	if _, err := register("next", renumbered); !errors.Is(err, ErrPCSCReaderInUse) {
+		t.Fatalf("reader was handed over before its old worker closed: %v", err)
+	}
+	p.releasePCSCReader(closing)
+	if _, err := register("next", renumbered); err != nil {
+		t.Fatalf("closed worker kept the reader: %v", err)
+	}
+}
+
+func TestReadPCSCCardGivesUpOnAStuckReader(t *testing.T) {
+	previous := pcscCardReadTimeout
+	pcscCardReadTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { pcscCardReadTimeout = previous })
+	p := NewPool(&config.Config{})
+	t.Cleanup(p.cancel)
+	b := &blockedPCSCOpen{entered: make(chan struct{}), release: make(chan struct{})}
+	p.pcscService = pcsc.NewWithBackend(b)
+	reader := pcsc.Reader{Name: "Reader A", USBPath: "1-2"}
+	readers := []pcsc.Reader{reader}
+	for range 2 {
+		if _, err := p.ReadPCSCCard(context.Background(), reader, readers); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want a timeout", err)
+		}
+	}
+	if got := b.opens.Load(); got != 1 {
+		t.Fatalf("a stuck reader was opened %d times, want 1", got)
+	}
+	close(b.release)
+	pcscCardReadTimeout = 5 * time.Second
+	if _, err := p.ReadPCSCCard(context.Background(), reader, readers); !errors.Is(err, pcsc.ErrNoCard) {
+		t.Fatalf("err = %v, want the reader to be usable again", err)
+	}
+}
+
+func TestReadPCSCCardAsksTheWorkerThatHoldsTheReader(t *testing.T) {
+	p := NewPool(&config.Config{})
+	t.Cleanup(p.cancel)
+	b := &blockedPCSCOpen{entered: make(chan struct{}), release: make(chan struct{})}
+	close(b.release)
+	p.pcscService = pcsc.NewWithBackend(b)
+	held := pcsc.Reader{Name: "Reader A", USBPath: "1-2", CardPresent: true}
+	owner := &Worker{ID: "a", Config: bindPCSCReader(config.DeviceConfig{ID: "a"}, held)}
+	owner.state.Identity.ICCID, owner.state.Identity.NativeSPN = "8900000000000001111", "Operator A"
+	p.pcscReaderClaims = map[*Worker]pcsc.Reader{owner: held}
+	renamed := pcsc.Reader{Name: "Reader B", USBPath: held.USBPath, CardPresent: true}
+	for _, reader := range []pcsc.Reader{held, renamed} {
+		got, err := p.ReadPCSCCard(context.Background(), reader, []pcsc.Reader{reader})
+		if err != nil || got.ICCID != "8900000000000001111" || got.SPN != "Operator A" || b.opens.Load() != 0 {
+			t.Fatalf("%s: identity=%+v err=%v opens=%d", reader.Name, got, err, b.opens.Load())
+		}
+	}
+}
+
+func TestPCSCReusedBusNumberDoesNotCarryAStableClaim(t *testing.T) {
+	claimed := pcsc.Reader{Name: "Reader A", USBPath: "5-4", StableUSBPath: "0000:00:14.0/usb2/4", CardPresent: true}
+	other := claimed
+	other.StableUSBPath = "0000:07:10.0/usb2/4"
+	p := NewPool(&config.Config{})
+	t.Cleanup(p.cancel)
+	owner := &Worker{ID: "old", Config: bindPCSCReader(config.DeviceConfig{ID: "old", PCSCUSBPath: claimed.StableUSBPath}, claimed)}
+	p.pcscReaderClaims = map[*Worker]pcsc.Reader{owner: claimed}
+	selection := pcscReaderSelection{reader: other, readers: []pcsc.Reader{other}}
+	if got, err := p.pcscReaderOwner(selection); got != nil || err != nil {
+		t.Error("reader on another controller inherited old worker identity")
+	}
+	p.mu.Lock()
+	err := p.claimPCSCReaderLocked(&Worker{ID: "new"}, selection)
+	p.mu.Unlock()
+	if err != nil {
+		t.Fatalf("reader on another controller inherited old claim: %v", err)
+	}
+}
+
+func TestPCSCAmbiguousSlotDoesNotExposeCachedIdentity(t *testing.T) {
+	p := NewPool(&config.Config{})
+	t.Cleanup(p.cancel)
+	held := pcsc.Reader{Name: "Old 00 00", USBPath: "1-2", StableUSBPath: "0000:00:14.0/usb2/2", CardPresent: true}
+	owner := &Worker{ID: "old", Config: bindPCSCReader(config.DeviceConfig{ID: "old", PCSCUSBPath: held.StableUSBPath}, held)}
+	owner.state.Identity.ICCID = "8900000000000001111"
+	p.pcscReaderClaims = map[*Worker]pcsc.Reader{owner: held}
+	unresolved := held
+	unresolved.StableUSBPath = ""
+	if identity, err := p.ReadPCSCCard(context.Background(), unresolved, []pcsc.Reader{unresolved}); !errors.Is(err, ErrPCSCReaderInUse) || identity.ICCID != "" {
+		t.Fatalf("missing stable path exposed cached card or lost reservation: %v", err)
+	}
+	slots := []pcsc.Reader{held, held}
+	slots[0].Name = "New 00 00"
+	slots[1].Name = "New 00 01"
+	for _, slot := range slots {
+		identity, err := p.ReadPCSCCard(context.Background(), slot, slots)
+		if !errors.Is(err, ErrPCSCReaderInUse) || identity.ICCID != "" {
+			t.Fatalf("ambiguous slot returned a card identity or lost its reservation: %v", err)
+		}
+	}
+}

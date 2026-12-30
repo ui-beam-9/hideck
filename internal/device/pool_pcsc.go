@@ -17,6 +17,8 @@ import (
 	"github.com/yibaiba/hideck/pkg/smscodec"
 )
 
+var pcscCardReadTimeout = 3 * time.Second
+
 func pcscSelector(cfg config.DeviceConfig) pcsc.Selector {
 	return pcsc.Selector{
 		USBPath: strings.TrimSpace(cfg.PCSCUSBPath), ReaderName: strings.TrimSpace(cfg.PCSCReaderName),
@@ -60,7 +62,8 @@ func (p *Pool) addPCSCWorkerFromConfig(devCfg config.DeviceConfig, attempt uint6
 	if w.CurrentICCID() != "" {
 		p.resolveAndApplyPolicy(w, "pcsc_startup")
 	}
-	logger.Info("PC/SC 读卡器设备已启动", "device", devCfg.ID, "reader", reader.Name, "usb_path", reader.USBPath)
+	logger.Info("PC/SC 读卡器设备已启动", "device", devCfg.ID, "reader", reader.Name, "usb_path", reader.USBPath,
+		"stable_usb_path", reader.StableUSBPath, "path_error", reader.PathError, "bound_by", devCfg.PCSCUSBPath)
 	return w, nil
 }
 
@@ -71,6 +74,38 @@ func (p *Pool) sharedPCSCService() *pcsc.Service {
 		p.pcscService = pcsc.New()
 	}
 	return p.pcscService
+}
+
+// ReadPCSCCard identifies the card in one of the scanned readers. The worker that holds the reader already
+// knows its card, so only a free reader is opened. PC/SC calls ignore ctx, so the wait is
+// bounded here: one stuck card must not block the whole reader list.
+func (p *Pool) ReadPCSCCard(ctx context.Context, reader pcsc.Reader, readers []pcsc.Reader) (pcsc.Identity, error) {
+	owner, err := p.pcscReaderOwner(pcscReaderSelection{reader: reader, readers: readers})
+	if err != nil {
+		return pcsc.Identity{}, err
+	}
+	if owner != nil {
+		status := owner.ProjectDeviceStatus()
+		return pcsc.Identity{ICCID: status.ICCID, SPN: status.NativeSPN}, nil
+	}
+	selector := reader.PreferredSelector()
+	ctx, cancel := context.WithTimeout(ctx, pcscCardReadTimeout)
+	defer cancel()
+	type result struct {
+		identity pcsc.Identity
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		identity, err := p.sharedPCSCService().ReadPublicIdentity(ctx, selector)
+		done <- result{identity, err}
+	}()
+	select {
+	case read := <-done:
+		return read.identity, read.err
+	case <-ctx.Done():
+		return pcsc.Identity{}, fmt.Errorf("读卡没有完成，上限 %s: %w", pcscCardReadTimeout, ctx.Err())
+	}
 }
 
 func (p *Pool) reconcilePCSCReaders(opts rescanReconnectOptions, allDevices, devices []config.DeviceConfig) error {
@@ -106,6 +141,14 @@ func (p *Pool) reconcilePCSCReader(
 	reader, found := pcsc.MatchReader(readers, pcscSelector(cfg))
 	worker := p.GetWorker(cfg.ID)
 	if !found || !reader.CardPresent {
+		if worker == nil && opts.quiet {
+			return
+		}
+		reason := pcsc.ErrNoCard
+		if !found {
+			reason = pcsc.NotFoundError(readers, pcscSelector(cfg))
+		}
+		logger.Info("PC/SC 读卡器未就绪", "device", cfg.ID, "reason", reason)
 		p.removeMissingPCSCWorker(opts, cfg, worker)
 		return
 	}
@@ -113,7 +156,7 @@ func (p *Pool) reconcilePCSCReader(
 		return
 	}
 	logger.Info("检测到 PC/SC 卡片上线，自动启动", "device", cfg.ID, "reader", reader.Name)
-	startedWorker, err := p.AddWorkerFromConfig(bindPCSCReader(cfg, reader))
+	startedWorker, err := p.AddWorkerFromConfig(cfg)
 	if err != nil {
 		logger.Warn("自动启动 PC/SC 设备失败", "device", cfg.ID, "err", err)
 		return
@@ -155,7 +198,7 @@ func (p *Pool) pcscMonitorLoop() {
 		case <-ticker.C:
 			devices := p.managedDevices()
 			_, readers := partitionManagedDevices(devices)
-			if err := p.reconcilePCSCReaders(rescanReconnectOptions{}, devices, readers); err != nil {
+			if err := p.reconcilePCSCReaders(rescanReconnectOptions{quiet: true}, devices, readers); err != nil {
 				logger.Debug("PC/SC 卡片状态轮询失败", "err", err)
 			}
 		}
@@ -193,7 +236,7 @@ func resolvePCSCReader(ctx context.Context, service *pcsc.Service, selector pcsc
 	}
 	reader, ok := pcsc.MatchReader(readers, selector)
 	if !ok {
-		return pcscReaderSelection{}, pcsc.ErrReaderNotFound
+		return pcscReaderSelection{}, pcsc.NotFoundError(readers, selector)
 	}
 	if !reader.CardPresent {
 		return pcscReaderSelection{}, pcsc.ErrNoCard
@@ -203,7 +246,12 @@ func resolvePCSCReader(ctx context.Context, service *pcsc.Service, selector pcsc
 
 func bindPCSCReader(cfg config.DeviceConfig, reader pcsc.Reader) config.DeviceConfig {
 	cfg.PCSCReaderName = reader.Name
-	cfg.PCSCUSBPath = reader.USBPath
+	// A stable binding stays valid if the bus is renumbered while the worker runs.
+	if reader.StableUSBPath != "" && strings.TrimSpace(cfg.PCSCUSBPath) == reader.StableUSBPath {
+		cfg.PCSCUSBPath = reader.StableUSBPath
+	} else {
+		cfg.PCSCUSBPath = reader.USBPath
+	}
 	cfg.ControlDevice = reader.Name
 	cfg.USBPath = reader.USBPath
 	cfg.DeviceBackend = config.ESIMTransportPCSC
